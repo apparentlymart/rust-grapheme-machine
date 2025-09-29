@@ -101,12 +101,12 @@
 mod properties;
 mod state;
 
-use core::iter::FusedIterator;
+use core::{iter::FusedIterator, marker::PhantomData};
 
 pub use properties::*;
 
 use state::State;
-use u8char::u8char;
+pub use u8char::u8char;
 
 /// A finite state machine for detecting grapheme cluster boundaries.
 ///
@@ -130,7 +130,7 @@ use u8char::u8char;
 /// byte. Each newly-submitted character therefore updates the record of
 /// the most recent character and advances the internal state machine based
 /// on the new character.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GraphemeMachine {
     state: State,
     prev: Option<CharProperties>,
@@ -139,7 +139,7 @@ pub struct GraphemeMachine {
 impl GraphemeMachine {
     /// Constructs a new [`GraphemeMachine`] in an initial "start of input"
     /// state.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         GraphemeMachine {
             state: State::Base,
             prev: None,
@@ -158,7 +158,7 @@ impl GraphemeMachine {
     /// At the start of input when there is no previous character the action
     /// is always [`ClusterAction::Split`], because there is no current
     /// grapheme cluster to possibly extend.
-    pub fn next_char_properties(&mut self, next: CharProperties) -> ClusterAction {
+    pub const fn next_char_properties(&mut self, next: CharProperties) -> ClusterAction {
         let (boundary, next_state) = self.state.transition(self.prev, next);
         self.state = next_state;
         self.prev = Some(next);
@@ -174,7 +174,7 @@ impl GraphemeMachine {
     ///
     /// Refer to the documentation of that function for information on the
     /// meaning of the result.
-    pub fn next_u8char(&mut self, c: u8char) -> ClusterAction {
+    pub const fn next_u8char(&mut self, c: u8char) -> ClusterAction {
         let props = CharProperties::for_u8char(c);
         self.next_char_properties(props)
     }
@@ -190,7 +190,7 @@ impl GraphemeMachine {
     /// first convert the given character to the `u8char` representation. If
     /// you already have the character in `u8char` form then you can avoid
     /// unnecessary conversions by calling [`Self::next_u8char`] instead.
-    pub fn next_char(&mut self, c: char) -> ClusterAction {
+    pub const fn next_char(&mut self, c: char) -> ClusterAction {
         let props = CharProperties::for_char(c);
         self.next_char_properties(props)
     }
@@ -213,30 +213,11 @@ impl GraphemeMachine {
     /// end of the string is reached, so it's okay to provide streaming
     /// input in a series of [`str`] chunks even if there are grapheme
     /// clusters straddling across the buffer boundaries.
-    pub fn next_u8chars_from_str<'a>(
-        &'a mut self,
-        s: &'a str,
-    ) -> impl Iterator<Item = (ClusterAction, u8char)> + FusedIterator + 'a {
-        struct Iter<'a> {
-            machine: &'a mut GraphemeMachine,
-            remain: &'a str,
-        }
-        impl<'a> Iterator for Iter<'a> {
-            type Item = (ClusterAction, u8char);
-            fn next(&mut self) -> Option<Self::Item> {
-                let (next, rest) = u8char::from_string_prefix(self.remain);
-                let Some(next) = next else {
-                    return None;
-                };
-                let action = self.machine.next_u8char(next);
-                self.remain = rest;
-                Some((action, next))
-            }
-        }
-        impl<'a> FusedIterator for Iter<'a> {}
-        Iter {
+    pub const fn next_u8chars_from_str<'a>(&'a mut self, s: &'a str) -> IterChar<'a, u8char> {
+        IterChar::<u8char> {
             machine: self,
             remain: s,
+            _marker: PhantomData,
         }
     }
 
@@ -244,11 +225,12 @@ impl GraphemeMachine {
     /// also converts the characters to [`char`], for more convenient use
     /// by callers who are interacting with something that only supports
     /// Rust's standard character representation.
-    pub fn next_chars_from_str<'a>(
-        &'a mut self,
-        s: &'a str,
-    ) -> impl Iterator<Item = (ClusterAction, char)> + FusedIterator + 'a {
-        self.next_u8chars_from_str(s).map(|(a, c)| (a, c.to_char()))
+    pub const fn next_chars_from_str<'a>(&'a mut self, s: &'a str) -> IterChar<'a, char> {
+        IterChar::<char> {
+            machine: self,
+            remain: s,
+            _marker: PhantomData,
+        }
     }
 
     /// Tells the state machine that the input stream has ended.
@@ -269,15 +251,25 @@ impl GraphemeMachine {
     /// For consistency with the other machine-advancing methods this returns
     /// an action to take, but at the end of input the action is always
     /// [`ClusterAction::Split`] to mark the end of the final grapheme cluster.
-    pub fn end_of_input(&mut self) -> ClusterAction {
+    pub const fn end_of_input(&mut self) -> ClusterAction {
         self.state = State::Base;
         self.prev = None;
         ClusterAction::Split
     }
+
+    /// Const-compatible `Eq`.
+    pub const fn eq(self, other: Self) -> bool {
+        self.state.eq(other.state)
+            && match (self.prev, other.prev) {
+                (Some(prev), Some(other_prev)) => prev.eq(other_prev),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// What to do with a new character after presenting it to a [GraphemeMachine].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClusterAction {
     /// Treat the new character as an extension of the current grapheme cluster.
     Continue,
@@ -285,6 +277,61 @@ pub enum ClusterAction {
     /// that initially consists only of the new character.
     Split,
 }
+impl ClusterAction {
+    /// Const-compatible `Eq`.
+    pub const fn eq(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Continue, Self::Continue) | (Self::Split, Self::Split)
+        )
+    }
+}
+
+/// An iterator over characters of type either u8char or char.
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct IterChar<'a, T> {
+    machine: &'a mut GraphemeMachine,
+    remain: &'a str,
+    _marker: PhantomData<T>,
+}
+impl<'a> IterChar<'a, u8char> {
+    pub const fn next(&mut self) -> Option<(ClusterAction, u8char)> {
+        let (next, rest) = u8char::from_string_prefix(self.remain);
+        let Some(next) = next else {
+            return None;
+        };
+        let action = self.machine.next_u8char(next);
+        self.remain = rest;
+        Some((action, next))
+    }
+}
+impl<'a> Iterator for IterChar<'a, u8char> {
+    type Item = (ClusterAction, u8char);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next()
+    }
+}
+impl<'a> FusedIterator for IterChar<'a, u8char> {}
+
+impl<'a> IterChar<'a, char> {
+    pub const fn next(&mut self) -> Option<(ClusterAction, char)> {
+        let (next, rest) = u8char::from_string_prefix(self.remain);
+        let Some(next) = next else {
+            return None;
+        };
+        let action = self.machine.next_u8char(next);
+        self.remain = rest;
+        Some((action, next.to_char()))
+    }
+}
+impl<'a> Iterator for IterChar<'a, char> {
+    type Item = (ClusterAction, char);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next()
+    }
+}
+impl<'a> FusedIterator for IterChar<'a, char> {}
 
 #[cfg(test)]
 mod tests;
